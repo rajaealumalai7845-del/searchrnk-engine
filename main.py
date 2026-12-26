@@ -1,9 +1,10 @@
-"""SearchRNK engine v4: async crawler and SEO checks, streamed as NDJSON.
+"""SearchRNK engine v5: async crawler and SEO checks, streamed as NDJSON.
 
 The crawler identifies itself, obeys robots.txt and slows down when a site asks it to.
 It does not try to get past bot protection: blocked pages are reported as blocked.
 """
 import asyncio
+import hashlib
 import ipaddress
 import json
 import os
@@ -21,8 +22,10 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
+import deep
+
 BOT_NAME = "SearchRNKBot"
-USER_AGENT = os.getenv("USER_AGENT", f"Mozilla/5.0 (compatible; {BOT_NAME}/4.0; +https://seolanding.pages.dev)")
+USER_AGENT = os.getenv("USER_AGENT", f"Mozilla/5.0 (compatible; {BOT_NAME}/5.0; +https://seolanding.pages.dev)")
 ORIGIN_REGEX = os.getenv("ALLOW_ORIGIN_REGEX", r"https://([a-z0-9-]+\.)?(seolanding\.pages\.dev|searchrnk\.com)")
 EXTRA_ORIGINS = [o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
 ALLOW_PRIVATE = os.getenv("ALLOW_PRIVATE_HOSTS") == "1"  # local testing only
@@ -34,7 +37,7 @@ MAX_JOBS = int(os.getenv("MAX_JOBS", "3"))
 AUDIT_SECONDS = 240
 SKIP_EXT = re.compile(r"\.(jpe?g|png|gif|webp|avif|svg|ico|css|js|mjs|pdf|zip|gz|mp4|mp3|woff2?|ttf|xml|json|txt)$", re.I)
 
-app = FastAPI(title="SearchRNK Engine", version="4.0.0")
+app = FastAPI(title="SearchRNK Engine", version="5.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=EXTRA_ORIGINS, allow_origin_regex=ORIGIN_REGEX,
                    allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
 
@@ -144,6 +147,7 @@ def analyse(res: dict) -> dict:
     canonical = attr('link[rel="canonical"]', "href")
     robots = (attr('meta[name="robots"]', "content") + " " + res["headers"].get("x-robots-tag", "")).lower()
     links, external = set(), 0
+    anchors, generic, externals, nofollow = {}, 0, [], 0
     base = attr("base", "href")
     base = urljoin(res["final"], base) if base else res["final"]
     for a in tree.css("a[href]"):
@@ -152,10 +156,20 @@ def analyse(res: dict) -> dict:
             continue
         try:
             link = normalise(urljoin(base, href))
+            label = " ".join(a.text(separator=" ", strip=True).split())
+            if not label:
+                img = a.css_first("img[alt]")
+                label = (img.attributes.get("alt") if img else a.attributes.get("aria-label")) or ""
+            if label.lower().strip(" .→»>") in deep.GENERIC or not label:
+                generic += 1
+            nofollow += "nofollow" in (a.attributes.get("rel") or "")
             if site_key(link) == site_key(res["final"]):
                 links.add(link)
+                anchors.setdefault(link, label[:80])
             else:
                 external += 1
+                if len(externals) < 30:
+                    externals.append(link)
         except ValueError:
             continue
     page = {
@@ -169,10 +183,38 @@ def analyse(res: dict) -> dict:
         "images": len(images), "missing_alt": sum(1 for i in images if "alt" not in i.attributes),
         "external_links": external, "internal_links": len(links),
     }
+    schema_types = []
+    for node in tree.css('script[type="application/ld+json"]'):
+        schema_types += re.findall(r'"@type"\s*:\s*"([A-Za-z]+)"', node.text()[:20000])
+    headers = res["headers"]
+    scripts = len(tree.css("script[src]"))
+    secure = res["final"].startswith("https://")
+    mixed = len(tree.css('img[src^="http://"],script[src^="http://"],iframe[src^="http://"],link[rel="stylesheet"][href^="http://"]')) if secure else 0
+    page |= {
+        "schema_types": list(dict.fromkeys(schema_types))[:15],
+        "social": {"og:title": attr('meta[property="og:title"]', "content"),
+                   "og:description": attr('meta[property="og:description"]', "content"),
+                   "og:image": attr('meta[property="og:image"]', "content"),
+                   "twitter:card": attr('meta[name="twitter:card"]', "content")},
+        "missing_alt_src": [(i.attributes.get("src") or "")[:200] for i in images if "alt" not in i.attributes][:10],
+        "unsized_images": sum(1 for i in images if not (i.attributes.get("width") and i.attributes.get("height"))),
+        "outline": None, "heading_problems": [], "generic_links": generic, "nofollow_links": nofollow,
+        "external_list": externals, "scripts": scripts, "mixed_content": mixed, "https": secure,
+        "compressed": bool(headers.get("content-encoding")), "cache_control": headers.get("cache-control", ""),
+        "hsts": bool(headers.get("strict-transport-security")),
+    }
+    page["outline"], page["heading_problems"] = deep.headings(tree)
     for node in tree.css("script,style,noscript,template,svg"):
         node.decompose()
     text = tree.body.text(separator=" ", strip=True) if tree.body else ""
-    page["words"] = len(re.findall(r"\w+", text))
+    tokens = [w.lower() for w in deep.WORD.findall(text)]
+    page["words"] = len(tokens)
+    page["text_ratio"] = round(len(text) * 100 / max(len(res["text"]), 1), 1)
+    page["keywords"] = {str(n): deep.phrases(tokens, n) for n in (1, 2, 3)}
+    page["reading"] = deep.reading(text, len(tokens))
+    page["needs_js"] = len(tokens) < 50 and scripts > 0
+    page["content_hash"] = hashlib.sha1(" ".join(tokens).encode()).hexdigest()[:16] if len(tokens) >= 50 else ""
+    page["links"] = [[u, t] for u, t in list(anchors.items())[:150]]
     page["_links"] = links
     page["_text"] = text[:200_000]
     return page
@@ -198,6 +240,16 @@ def issues_for(res: dict, p: dict) -> list[tuple[str, str]]:
     if p["words"] < 200: out.append(("low", "Thin content (under 200 words)"))
     if res["ms"] > 2000: out.append(("medium", "Server response over 2 seconds"))
     if len(res["chain"]) > 1: out.append(("medium", "Redirect chain"))
+    out += [("low", x) for x in p["heading_problems"]]
+    if p["needs_js"]: out.append(("high", "Content seems to need JavaScript to appear"))
+    if p["mixed_content"]: out.append(("medium", "Insecure (http) files on a secure page"))
+    if not p["https"]: out.append(("high", "Page is not served over HTTPS"))
+    if not p["schema"]: out.append(("low", "No structured data"))
+    if not p["social"]["og:title"] or not p["social"]["og:image"]: out.append(("low", "Incomplete social sharing tags"))
+    if p["generic_links"]: out.append(("low", "Links with empty or generic text"))
+    if not p["compressed"] and res["bytes"] > 20000: out.append(("low", "HTML is not compressed"))
+    path = urlsplit(res["final"]).path
+    if len(res["final"]) > 115 or "_" in path or path != path.lower(): out.append(("low", "URL is long or uses capitals or underscores"))
     return out
 
 
@@ -284,6 +336,9 @@ async def crawl(start_url: str, max_pages: int):
                             await asyncio.sleep(wait)
                         state["next"] = time.monotonic() + state["delay"]
                     res = await fetch(client, url)
+                    if res.get("error") in ("ConnectTimeout", "ReadTimeout", "ConnectError", "ReadError", "RemoteProtocolError") or res["status"] in (500, 502, 504):
+                        await asyncio.sleep(1.5)  # one polite retry for temporary failures
+                        res = await fetch(client, url)
                     if res["status"] in (429, 503):
                         ra = res["headers"].get("retry-after", "")
                         state["delay"] = min(max(state["delay"] * 2, 1.0), 8.0)
@@ -341,6 +396,9 @@ async def crawl(start_url: str, max_pages: int):
                 t.cancel()
             await asyncio.gather(*tasks, done_all, return_exceptions=True)
 
+        hashes = Counter(p["content_hash"] for p in pages if p.get("content_hash"))
+        if same := sum(n for n in hashes.values() if n > 1):
+            counts[("medium", "Duplicate page content")] += same
         for groups, label in ((titles, "Duplicate title"), (descs, "Duplicate meta description")):
             n = sum(len(v) for v in groups.values() if len(v) > 1)
             if n:
